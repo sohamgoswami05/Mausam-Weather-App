@@ -1,14 +1,13 @@
 package com.imd.mausam2.ui
 
 import android.app.Application
-import android.speech.tts.TextToSpeech
-import android.speech.tts.UtteranceProgressListener
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.imd.mausam2.data.model.CompleteWeatherData
 import com.imd.mausam2.data.model.LocationInfo
 import com.imd.mausam2.data.model.PersonaType
 import com.imd.mausam2.data.repository.WeatherRepository
+import com.imd.mausam2.domain.MausamNeuralVoiceEngine
 import com.imd.mausam2.domain.SmartGlanceAI
 import com.imd.mausam2.ui.components.NavTab
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -17,10 +16,11 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.util.*
 
-class MausamViewModel(application: Application) : AndroidViewModel(application), TextToSpeech.OnInitListener {
+class MausamViewModel(application: Application) : AndroidViewModel(application) {
 
     private val repository = WeatherRepository(application)
     private val prefs = application.getSharedPreferences("mausam2_user_prefs", Application.MODE_PRIVATE)
+    private val voiceEngine = MausamNeuralVoiceEngine(application)
 
     private val _weatherData = MutableStateFlow<CompleteWeatherData?>(null)
     val weatherData: StateFlow<CompleteWeatherData?> = _weatherData.asStateFlow()
@@ -37,11 +37,25 @@ class MausamViewModel(application: Application) : AndroidViewModel(application),
     private val _isHindi = MutableStateFlow(prefs.getBoolean("pref_is_hindi", false))
     val isHindi: StateFlow<Boolean> = _isHindi.asStateFlow()
 
+    private val _isFahrenheit = MutableStateFlow(prefs.getBoolean("pref_is_fahrenheit", false))
+    val isFahrenheit: StateFlow<Boolean> = _isFahrenheit.asStateFlow()
+
+    private val _wallpaperTheme = MutableStateFlow(com.imd.mausam2.domain.WallpaperTheme.fromId(prefs.getString("pref_wallpaper_theme", "slate")))
+    val wallpaperTheme: StateFlow<com.imd.mausam2.domain.WallpaperTheme> = _wallpaperTheme.asStateFlow()
+
+    private val _weatherEffectsEnabled = MutableStateFlow(prefs.getBoolean("pref_weather_effects", true))
+    val weatherEffectsEnabled: StateFlow<Boolean> = _weatherEffectsEnabled.asStateFlow()
+
+    private val _largeTextEnabled = MutableStateFlow(prefs.getBoolean("pref_large_text", false))
+    val largeTextEnabled: StateFlow<Boolean> = _largeTextEnabled.asStateFlow()
+
+    private val _audioLanguageHindi = MutableStateFlow(prefs.getBoolean("pref_audio_is_hindi", prefs.getBoolean("pref_is_hindi", false)))
+    val audioLanguageHindi: StateFlow<Boolean> = _audioLanguageHindi.asStateFlow()
+
     private val _smartGlanceText = MutableStateFlow("")
     val smartGlanceText: StateFlow<String> = _smartGlanceText.asStateFlow()
 
-    private val _isPlayingAudio = MutableStateFlow(false)
-    val isPlayingAudio: StateFlow<Boolean> = _isPlayingAudio.asStateFlow()
+    val isPlayingAudio: StateFlow<Boolean> = voiceEngine.isPlaying
 
     // Tab Navigation State
     private val _currentTab = MutableStateFlow(NavTab.HOME)
@@ -51,39 +65,9 @@ class MausamViewModel(application: Application) : AndroidViewModel(application),
     private val _showOnboarding = MutableStateFlow(!prefs.getBoolean("has_completed_onboarding", false))
     val showOnboarding: StateFlow<Boolean> = _showOnboarding.asStateFlow()
 
-    private var tts: TextToSpeech? = null
-    private var ttsReady = false
-
     init {
-        tts = TextToSpeech(application, this)
+        voiceEngine.setLanguage(_isHindi.value)
         loadWeather(WeatherRepository.PRESET_CITIES.first())
-    }
-
-    override fun onInit(status: Int) {
-        if (status == TextToSpeech.SUCCESS) {
-            ttsReady = true
-            updateTtsLanguage(_isHindi.value)
-            tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                override fun onStart(utteranceId: String?) {
-                    _isPlayingAudio.value = true
-                }
-                override fun onDone(utteranceId: String?) {
-                    _isPlayingAudio.value = false
-                }
-                override fun onError(utteranceId: String?) {
-                    _isPlayingAudio.value = false
-                }
-            })
-        }
-    }
-
-    private fun updateTtsLanguage(hindi: Boolean) {
-        if (!ttsReady) return
-        val loc = if (hindi) Locale("hi", "IN") else Locale.US
-        val res = tts?.setLanguage(loc)
-        if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
-            tts?.language = Locale.US
-        }
     }
 
     fun loadWeather(location: LocationInfo, forceRefresh: Boolean = false) {
@@ -106,6 +90,10 @@ class MausamViewModel(application: Application) : AndroidViewModel(application),
         _showOnboarding.value = true
     }
 
+    fun dismissOnboarding() {
+        _showOnboarding.value = false
+    }
+
     fun completeOnboarding(newPersonas: Set<PersonaType>) {
         _activePersonas.value = newPersonas
         val ids = newPersonas.map { it.id }.toSet()
@@ -118,11 +106,55 @@ class MausamViewModel(application: Application) : AndroidViewModel(application),
     }
 
     fun toggleLanguage() {
-        val newLang = !_isHindi.value
-        _isHindi.value = newLang
-        prefs.edit().putBoolean("pref_is_hindi", newLang).apply()
-        updateTtsLanguage(newLang)
+        setLanguage(!_isHindi.value)
+    }
+
+    fun setLanguage(isHindi: Boolean) {
+        _isHindi.value = isHindi
+        prefs.edit().putBoolean("pref_is_hindi", isHindi).apply()
+        voiceEngine.setLanguage(isHindi)
         _weatherData.value?.let { updateSmartGlance(it) }
+    }
+
+    fun setUnit(isFahrenheit: Boolean) {
+        _isFahrenheit.value = isFahrenheit
+        prefs.edit().putBoolean("pref_is_fahrenheit", isFahrenheit).apply()
+    }
+
+    fun toggleUnit() {
+        setUnit(!_isFahrenheit.value)
+    }
+
+    fun setWallpaperTheme(theme: com.imd.mausam2.domain.WallpaperTheme) {
+        _wallpaperTheme.value = theme
+        prefs.edit().putString("pref_wallpaper_theme", theme.id).apply()
+    }
+
+    fun toggleWeatherEffects() {
+        val newVal = !_weatherEffectsEnabled.value
+        _weatherEffectsEnabled.value = newVal
+        prefs.edit().putBoolean("pref_weather_effects", newVal).apply()
+    }
+
+    fun toggleLargeText() {
+        val newVal = !_largeTextEnabled.value
+        _largeTextEnabled.value = newVal
+        prefs.edit().putBoolean("pref_large_text", newVal).apply()
+    }
+
+    fun setAudioLanguage(isHindi: Boolean) {
+        _audioLanguageHindi.value = isHindi
+        prefs.edit().putBoolean("pref_audio_is_hindi", isHindi).apply()
+    }
+
+    fun toggleActivePersona(persona: PersonaType) {
+        val current = _activePersonas.value.toMutableSet()
+        if (current.contains(persona)) {
+            if (current.size > 1) current.remove(persona) // keep at least 1 active
+        } else {
+            current.add(persona)
+        }
+        updateActivePersonas(current)
     }
 
     fun updateActivePersonas(newSet: Set<PersonaType>) {
@@ -136,16 +168,31 @@ class MausamViewModel(application: Application) : AndroidViewModel(application),
         _selectedFilter.value = persona
     }
 
-    fun toggleAudio() {
-        if (_isPlayingAudio.value) {
-            tts?.stop()
-            _isPlayingAudio.value = false
-        } else {
-            val text = _smartGlanceText.value
-            if (text.isNotBlank() && ttsReady) {
-                _isPlayingAudio.value = true
-                tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "mausam_speech_id")
+    fun playBriefing(isHindi: Boolean) {
+        if (voiceEngine.isPlaying.value) {
+            voiceEngine.stop()
+        }
+        val data = _weatherData.value ?: return
+        if (isHindi) {
+            val textDevanagari = SmartGlanceAI.generateInsightHi(data, _activePersonas.value)
+            val textPhonetic = SmartGlanceAI.generateInsightHiSpeech(data, _activePersonas.value)
+            if (textDevanagari.isNotBlank()) {
+                voiceEngine.speak(textDevanagari, isHindi = true, speechFallbackText = textPhonetic)
             }
+        } else {
+            val textEn = SmartGlanceAI.generateInsightEn(data, _activePersonas.value)
+            if (textEn.isNotBlank()) {
+                voiceEngine.speak(textEn, isHindi = false, speechFallbackText = textEn)
+            }
+        }
+    }
+
+    fun toggleAudio() {
+        if (voiceEngine.isPlaying.value) {
+            voiceEngine.stop()
+        } else {
+            // Play in preferred audio language (or app language)
+            playBriefing(_audioLanguageHindi.value)
         }
     }
 
@@ -176,7 +223,6 @@ class MausamViewModel(application: Application) : AndroidViewModel(application),
 
     override fun onCleared() {
         super.onCleared()
-        tts?.stop()
-        tts?.shutdown()
+        voiceEngine.shutdown()
     }
 }
